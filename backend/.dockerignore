@@ -1,0 +1,42 @@
+# Dependencies
+node_modules
+npm-debug.log
+
+# Environment files (use Docker secrets or env vars)
+.env
+.env.*
+!.env.template
+
+# Development files
+.git
+.gitignore
+.eslintrc*
+.prettierrc*
+jest.config.js
+*.test.js
+*.spec.js
+__tests__
+coverage
+
+# IDE
+.vscode
+.idea
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+logs
+*.log
+
+# Build artifacts
+dist
+build
+
+# Documentation
+README.md
+CHANGELOG.md
+docs

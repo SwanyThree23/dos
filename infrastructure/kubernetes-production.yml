@@ -1,0 +1,567 @@
+# SeeWhy LIVE - Kubernetes Production Manifests
+# Enterprise-grade orchestration for 5M+ concurrent users
+
+---
+# ===========================================
+# NAMESPACE
+# ===========================================
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: seewhy-prod
+  labels:
+    app: seewhy
+    environment: production
+
+---
+# ===========================================
+# CONFIG MAP - Application Configuration
+# ===========================================
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: app-config
+  namespace: seewhy-prod
+data:
+  NODE_ENV: "production"
+  PORT: "5000"
+  REDIS_HOST: "redis-service"
+  REDIS_PORT: "6379"
+  MONGODB_URI: "mongodb://mongodb-service:27017/seewhy"
+
+---
+# ===========================================
+# SECRET - Sensitive Data (use external secrets manager in production)
+# ===========================================
+apiVersion: v1
+kind: Secret
+metadata:
+  name: app-secret
+  namespace: seewhy-prod
+type: Opaque
+stringData:
+  JWT_SECRET: "replace-with-secure-secret-in-production"
+  STRIPE_SECRET_KEY: "sk_test_replace_in_production"
+  # Add other secrets as needed
+
+---
+# ===========================================
+# BACKEND DEPLOYMENT
+# ===========================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backend
+  namespace: seewhy-prod
+  labels:
+    app: seewhy
+    component: backend
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: seewhy
+      component: backend
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 25%
+      maxUnavailable: 25%
+  template:
+    metadata:
+      labels:
+        app: seewhy
+        component: backend
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "5000"
+        prometheus.io/path: "/metrics"
+    spec:
+      serviceAccountName: seewhy-backend
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1001
+        fsGroup: 1001
+      containers:
+        - name: backend
+          image: seewhy/backend:latest
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 5000
+              name: http
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: app-config
+            - secretRef:
+                name: app-secret
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "2000m"
+              memory: "2Gi"
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 5000
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 5000
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: seewhy
+                    component: backend
+                topologyKey: kubernetes.io/hostname
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: seewhy
+              component: backend
+
+---
+# ===========================================
+# BACKEND HPA - Horizontal Pod Autoscaler
+# ===========================================
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: backend-hpa
+  namespace: seewhy-prod
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: backend
+  minReplicas: 3
+  maxReplicas: 50
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 80
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 60
+      policies:
+        - type: Pods
+          value: 4
+          periodSeconds: 60
+        - type: Percent
+          value: 100
+          periodSeconds: 60
+    scaleDown:
+      stabilizationWindowSeconds: 300
+      policies:
+        - type: Pods
+          value: 2
+          periodSeconds: 120
+
+---
+# ===========================================
+# BACKEND SERVICE
+# ===========================================
+apiVersion: v1
+kind: Service
+metadata:
+  name: backend-service
+  namespace: seewhy-prod
+  labels:
+    app: seewhy
+    component: backend
+spec:
+  type: ClusterIP
+  ports:
+    - port: 5000
+      targetPort: 5000
+      protocol: TCP
+      name: http
+  selector:
+    app: seewhy
+    component: backend
+
+---
+# ===========================================
+# FRONTEND DEPLOYMENT
+# ===========================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: frontend
+  namespace: seewhy-prod
+  labels:
+    app: seewhy
+    component: frontend
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: seewhy
+      component: frontend
+  template:
+    metadata:
+      labels:
+        app: seewhy
+        component: frontend
+    spec:
+      containers:
+        - name: frontend
+          image: seewhy/frontend:latest
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 80
+              name: http
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "500m"
+              memory: "256Mi"
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 80
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 80
+            initialDelaySeconds: 5
+            periodSeconds: 5
+
+---
+# ===========================================
+# FRONTEND SERVICE
+# ===========================================
+apiVersion: v1
+kind: Service
+metadata:
+  name: frontend-service
+  namespace: seewhy-prod
+  labels:
+    app: seewhy
+    component: frontend
+spec:
+  type: ClusterIP
+  ports:
+    - port: 80
+      targetPort: 80
+      protocol: TCP
+      name: http
+  selector:
+    app: seewhy
+    component: frontend
+
+---
+# ===========================================
+# REDIS DEPLOYMENT
+# ===========================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis
+  namespace: seewhy-prod
+  labels:
+    app: seewhy
+    component: redis
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: seewhy
+      component: redis
+  template:
+    metadata:
+      labels:
+        app: seewhy
+        component: redis
+    spec:
+      containers:
+        - name: redis
+          image: redis:7-alpine
+          ports:
+            - containerPort: 6379
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "256Mi"
+            limits:
+              cpu: "500m"
+              memory: "1Gi"
+          volumeMounts:
+            - name: redis-data
+              mountPath: /data
+          command:
+            - redis-server
+            - --appendonly
+            - "yes"
+            - --maxmemory
+            - "512mb"
+            - --maxmemory-policy
+            - "allkeys-lru"
+      volumes:
+        - name: redis-data
+          persistentVolumeClaim:
+            claimName: redis-pvc
+
+---
+# ===========================================
+# REDIS SERVICE
+# ===========================================
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis-service
+  namespace: seewhy-prod
+spec:
+  type: ClusterIP
+  ports:
+    - port: 6379
+      targetPort: 6379
+  selector:
+    app: seewhy
+    component: redis
+
+---
+# ===========================================
+# REDIS PVC
+# ===========================================
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: redis-pvc
+  namespace: seewhy-prod
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 10Gi
+  storageClassName: standard
+
+---
+# ===========================================
+# MONGODB STATEFULSET
+# ===========================================
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: mongodb
+  namespace: seewhy-prod
+spec:
+  serviceName: mongodb-service
+  replicas: 1
+  selector:
+    matchLabels:
+      app: seewhy
+      component: mongodb
+  template:
+    metadata:
+      labels:
+        app: seewhy
+        component: mongodb
+    spec:
+      containers:
+        - name: mongodb
+          image: mongo:7.0
+          ports:
+            - containerPort: 27017
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "2000m"
+              memory: "4Gi"
+          volumeMounts:
+            - name: mongodb-data
+              mountPath: /data/db
+          env:
+            - name: MONGO_INITDB_DATABASE
+              value: seewhy
+  volumeClaimTemplates:
+    - metadata:
+        name: mongodb-data
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        resources:
+          requests:
+            storage: 50Gi
+        storageClassName: standard
+
+---
+# ===========================================
+# MONGODB SERVICE
+# ===========================================
+apiVersion: v1
+kind: Service
+metadata:
+  name: mongodb-service
+  namespace: seewhy-prod
+spec:
+  type: ClusterIP
+  ports:
+    - port: 27017
+      targetPort: 27017
+  selector:
+    app: seewhy
+    component: mongodb
+
+---
+# ===========================================
+# INGRESS
+# ===========================================
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: seewhy-ingress
+  namespace: seewhy-prod
+  annotations:
+    kubernetes.io/ingress.class: nginx
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/proxy-body-size: "100m"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+    nginx.ingress.kubernetes.io/websocket-services: "backend-service"
+spec:
+  tls:
+    - hosts:
+        - seewhy.live
+        - api.seewhy.live
+      secretName: seewhy-tls
+  rules:
+    - host: seewhy.live
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: frontend-service
+                port:
+                  number: 80
+    - host: api.seewhy.live
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: backend-service
+                port:
+                  number: 5000
+
+---
+# ===========================================
+# SERVICE ACCOUNT
+# ===========================================
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: seewhy-backend
+  namespace: seewhy-prod
+
+---
+# ===========================================
+# NETWORK POLICY
+# ===========================================
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: backend-network-policy
+  namespace: seewhy-prod
+spec:
+  podSelector:
+    matchLabels:
+      app: seewhy
+      component: backend
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: seewhy
+              component: frontend
+        - namespaceSelector:
+            matchLabels:
+              name: ingress-nginx
+      ports:
+        - protocol: TCP
+          port: 5000
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: seewhy
+              component: mongodb
+      ports:
+        - protocol: TCP
+          port: 27017
+    - to:
+        - podSelector:
+            matchLabels:
+              app: seewhy
+              component: redis
+      ports:
+        - protocol: TCP
+          port: 6379
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+      ports:
+        - protocol: TCP
+          port: 443
+
+---
+# ===========================================
+# POD DISRUPTION BUDGET
+# ===========================================
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: backend-pdb
+  namespace: seewhy-prod
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: seewhy
+      component: backend
